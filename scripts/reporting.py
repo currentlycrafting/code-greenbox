@@ -7,13 +7,14 @@ presentations and stakeholder communication.
 
 Responsibilities:
     - Format baseline metrics for display
-    - Generate strategy comparison reports
+    - Generate strategy comparison reports with rankings
+    - Show optimal combination of strategies
     - Create summary dashboards
     - Export results to various formats
 """
 
 import logging
-from typing import Dict, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from config import (
     CURRENCY_SYMBOL,
@@ -24,6 +25,8 @@ from travel_optimizer import (
     TravelOptimizer,
     OptimizationResult,
     BundlingResult,
+    StrategyRanking,
+    CombinedOptimizationResult,
 )
 
 # Configure logging for this module
@@ -152,27 +155,27 @@ def print_baseline_report(optimizer: TravelOptimizer) -> None:
     
     Output Includes:
         - Total CO2 emissions in kg
-        - Total travel costs in dollars
+        - Total revenue in dollars
         - Trip count (if available)
     
     Example:
         >>> print_baseline_report(optimizer)
         =============== BASELINE METRICS ===============
         Total CO2 Emissions: 112,525,859 kg
-        Total Travel Costs:  $187,000,000
+        Total Revenue:       $187,000,000
         Total Trips:         87,053
     """
     print_section_header("BASELINE METRICS")
     
     print(f"Total CO2 Emissions: {format_co2(optimizer.baseline_total_co2)}")
-    print(f"Total Travel Costs:  {format_currency(optimizer.baseline_total_cost)}")
+    print(f"Total Revenue:       {format_currency(optimizer.baseline_total_revenue)}")
     print(f"Total Trips:         {format_number_with_commas(len(optimizer.travel_dataframe))}")
 
 
 def print_optimization_result(
     result: OptimizationResult,
     baseline_co2: float,
-    baseline_cost: float
+    baseline_revenue: float
 ) -> None:
     """
     Print formatted results for a single optimization strategy.
@@ -183,56 +186,116 @@ def print_optimization_result(
     Args:
         result: OptimizationResult from running a strategy.
         baseline_co2: Original CO2 total for comparison.
-        baseline_cost: Original cost total for comparison.
+        baseline_revenue: Original revenue total for comparison.
     
     Output Includes:
         - Strategy name as header
+        - Application rate (from binary search optimization)
         - Optimized CO2 with reduction percentage
-        - Optimized cost with savings percentage
-    
-    Example:
-        >>> print_optimization_result(class_downgrade_result, base_co2, base_cost)
-        ======== Class Downgrade (Business/First → Economy) ========
-        Optimized CO2:   99,023,156 kg
-        CO2 Reduction:   12.00%
-        Optimized Cost:  $153,340,000
-        Cost Savings:    18.00%
+        - Revenue retained with retention percentage
+        - Efficiency score (CO2 reduction per dollar of revenue impact)
+        - Number of affected trips
     """
     print_section_header(result.strategy_name)
     
-    print(f"Optimized CO2:   {format_co2(result.total_optimized_co2)}")
-    print(f"CO2 Reduction:   {format_percentage(result.co2_reduction_percentage)}")
-    print(f"Optimized Cost:  {format_currency(result.total_optimized_cost)}")
-    print(f"Cost Savings:    {format_percentage(result.cost_savings_percentage)}")
+    print(f"Application Rate:    {format_percentage(result.application_rate * 100)}")
+    print(f"Affected Trips:      {format_number_with_commas(result.affected_trips)}")
+    print(f"Optimized CO2:       {format_co2(result.total_optimized_co2)}")
+    print(f"CO2 Reduction:       {format_percentage(result.co2_reduction_percentage)}")
+    print(f"Optimized Revenue:   {format_currency(result.total_optimized_revenue)}")
+    print(f"Revenue Retained:    {format_percentage(result.revenue_retention_percentage)}")
+    print(f"Efficiency Score:    {result.efficiency_score:,.2f} (kg CO2 / $ impact)")
 
 
 def print_bundling_result(result: BundlingResult) -> None:
     """
     Print formatted results for the trip bundling analysis.
     
-    Trip bundling results are different from other strategies because they
-    show potential savings rather than optimized totals.
+    Trip bundling results show potential savings from combining trips.
     
     Args:
         result: BundlingResult from trip bundling analysis.
     
     Output Includes:
+        - Application rate (from binary search optimization)
         - Potential CO2 savings in kg
-        - Potential cost savings in dollars
+        - Revenue impact (positive = increase)
         - Number of bundleable trip pairs identified
-    
-    Example:
-        >>> print_bundling_result(bundling_result)
-        ================ Trip Bundling ================
-        Potential CO2 Savings:    1,500,000 kg
-        Potential Cost Savings:   $2,400,000
-        Bundleable Trip Pairs:    3,245
+        - Efficiency score
     """
     print_section_header(result.strategy_name)
     
-    print(f"Potential CO2 Savings:    {format_co2(result.co2_savings)}")
-    print(f"Potential Cost Savings:   {format_currency(result.cost_savings)}")
+    print(f"Application Rate:         {format_percentage(result.application_rate * 100)}")
     print(f"Bundleable Trip Pairs:    {format_number_with_commas(result.bundleable_trip_pairs)}")
+    print(f"CO2 Savings:              {format_co2(result.co2_savings)}")
+    
+    # Format revenue impact with + sign if positive
+    if result.revenue_impact >= 0:
+        print(f"Revenue Impact:           +{format_currency(result.revenue_impact)}")
+    else:
+        print(f"Revenue Impact:           -{format_currency(abs(result.revenue_impact))}")
+    
+    print(f"Efficiency Score:         {result.efficiency_score:,.2f} (kg CO2 / $ impact)")
+
+
+def print_strategy_rankings(rankings: List[StrategyRanking]) -> None:
+    """
+    Print the efficiency rankings of all strategies.
+    
+    Strategies are ranked by their efficiency score (CO2 reduction per
+    dollar of revenue impact). Higher efficiency means better trade-off.
+    
+    Args:
+        rankings: List of StrategyRanking objects from optimizer.rank_strategies().
+    """
+    print_section_header("STRATEGY RANKINGS (by Efficiency)")
+    
+    print("\nRank | Strategy                              | Efficiency | CO2 Red. | Rev. Ret. | App. Rate")
+    print("-" * 100)
+    
+    for r in rankings:
+        name = r.strategy_name[:37].ljust(37)
+        efficiency = f"{r.efficiency_score:>10,.1f}"
+        co2_red = format_percentage(r.co2_reduction_percentage).rjust(8)
+        rev_ret = format_percentage(r.revenue_retention_percentage).rjust(9)
+        app_rate = format_percentage(r.application_rate * 100).rjust(9)
+        
+        print(f"{r.rank:>4} | {name} | {efficiency} | {co2_red} | {rev_ret} | {app_rate}")
+
+
+def print_optimal_combination(combination: CombinedOptimizationResult, optimizer: TravelOptimizer) -> None:
+    """
+    Print the optimal combination of strategies.
+    
+    Shows which strategies to apply together to maximize CO2 reduction
+    while keeping revenue loss within acceptable bounds.
+    
+    Args:
+        combination: CombinedOptimizationResult from optimizer.find_optimal_combination().
+        optimizer: TravelOptimizer for baseline reference.
+    """
+    print_section_header("OPTIMAL STRATEGY COMBINATION")
+    
+    print("\nStrategies to Apply (in order of efficiency):")
+    for i, strategy in enumerate(combination.strategies_applied, 1):
+        print(f"  {i}. {strategy}")
+    
+    print(f"\n{'='*50}")
+    print("COMBINED IMPACT:")
+    print(f"  Total CO2 Reduction:    {format_percentage(combination.total_co2_reduction_percentage)}")
+    print(f"  Revenue Retained:       {format_percentage(combination.total_revenue_retention_percentage)}")
+    print(f"  Final CO2:              {format_co2(combination.final_co2)}")
+    print(f"  Final Revenue:          {format_currency(combination.final_revenue)}")
+    
+    # Show the improvement
+    co2_saved = optimizer.baseline_total_co2 - combination.final_co2
+    revenue_change = combination.final_revenue - optimizer.baseline_total_revenue
+    
+    print(f"\n  CO2 Saved:              {format_co2(co2_saved)}")
+    if revenue_change >= 0:
+        print(f"  Revenue Change:         +{format_currency(revenue_change)}")
+    else:
+        print(f"  Revenue Change:         -{format_currency(abs(revenue_change))}")
 
 
 def print_full_optimization_report(
@@ -242,25 +305,15 @@ def print_full_optimization_report(
     """
     Print a comprehensive report of all optimization strategies.
     
-    This function generates a complete executive summary showing baseline
-    metrics followed by results from each optimization strategy.
+    This function generates a complete executive summary showing:
+        1. Baseline metrics
+        2. Individual strategy results with optimal application rates
+        3. Strategy rankings by efficiency
+        4. Optimal combination recommendation
     
     Args:
         optimizer: Initialized TravelOptimizer for baseline values.
         results: Dictionary of results from optimizer.run_all_optimizations().
-    
-    Output Sections:
-        1. Baseline metrics (current state)
-        2. Class downgrade strategy results
-        3. Short-haul modal shift results
-        4. Trip bundling opportunities
-        5. Regional train priority results
-        6. Policy enforcement results
-        7. Simulation complete footer
-    
-    Example:
-        >>> results = optimizer.run_all_optimizations()
-        >>> print_full_optimization_report(optimizer, results)
     """
     # Print baseline for reference
     print_baseline_report(optimizer)
@@ -273,15 +326,23 @@ def print_full_optimization_report(
             print_optimization_result(
                 result,
                 optimizer.baseline_total_co2,
-                optimizer.baseline_total_cost
+                optimizer.baseline_total_revenue
             )
         else:
             logger.warning(
                 f"Unknown result type for strategy '{strategy_key}': {type(result)}"
             )
     
+    # Rank strategies and show rankings
+    rankings = optimizer.rank_strategies(results)
+    print_strategy_rankings(rankings)
+    
+    # Find and show optimal combination
+    optimal_combination = optimizer.find_optimal_combination(results)
+    print_optimal_combination(optimal_combination, optimizer)
+    
     # Print completion footer
-    print_section_header("SIMULATION COMPLETE")
+    print_section_header("OPTIMIZATION COMPLETE")
 
 
 def generate_summary_table(
@@ -300,29 +361,22 @@ def generate_summary_table(
     
     Returns:
         Multi-line string containing the formatted summary table.
-    
-    Example:
-        >>> table = generate_summary_table(optimizer, results)
-        >>> print(table)
-        | Strategy              | CO2 Reduction | Cost Savings |
-        |-----------------------|---------------|--------------|
-        | Class Downgrade       | 12.00%        | 18.00%       |
-        | Short-Haul Shift      | 8.50%         | 5.20%        |
-        | ...                   | ...           | ...          |
     """
     lines = []
     
-    # Table header
-    lines.append("| Strategy                    | CO2 Reduction | Cost Savings |")
-    lines.append("|-----------------------------|---------------|--------------|")
+    # Table header - showing CO2 reduction, revenue retention, and efficiency
+    lines.append("| Strategy                    | CO2 Reduction | Rev. Retained | Efficiency | App. Rate |")
+    lines.append("|-----------------------------|---------------|---------------|------------|-----------|")
     
     # Table rows for each strategy
     for strategy_key, result in results.items():
         if isinstance(result, OptimizationResult):
             strategy_name = result.strategy_name[:27].ljust(27)
             co2_reduction = format_percentage(result.co2_reduction_percentage).rjust(13)
-            cost_savings = format_percentage(result.cost_savings_percentage).rjust(12)
-            lines.append(f"| {strategy_name} | {co2_reduction} | {cost_savings} |")
+            rev_retained = format_percentage(result.revenue_retention_percentage).rjust(13)
+            efficiency = f"{result.efficiency_score:>10,.1f}"
+            app_rate = format_percentage(result.application_rate * 100).rjust(9)
+            lines.append(f"| {strategy_name} | {co2_reduction} | {rev_retained} | {efficiency} | {app_rate} |")
         elif isinstance(result, BundlingResult):
             strategy_name = result.strategy_name[:27].ljust(27)
             # Calculate bundling percentages relative to baseline
@@ -330,14 +384,16 @@ def generate_summary_table(
                 co2_pct = (result.co2_savings / optimizer.baseline_total_co2) * 100
             else:
                 co2_pct = 0.0
-            if optimizer.baseline_total_cost > 0:
-                cost_pct = (result.cost_savings / optimizer.baseline_total_cost) * 100
+            if optimizer.baseline_total_revenue > 0:
+                rev_change_pct = (result.revenue_impact / optimizer.baseline_total_revenue) * 100
             else:
-                cost_pct = 0.0
+                rev_change_pct = 0.0
             
             co2_reduction = format_percentage(co2_pct).rjust(13)
-            cost_savings = format_percentage(cost_pct).rjust(12)
-            lines.append(f"| {strategy_name} | {co2_reduction} | {cost_savings} |")
+            rev_retained = format_percentage(100 + rev_change_pct).rjust(13)
+            efficiency = f"{result.efficiency_score:>10,.1f}"
+            app_rate = format_percentage(result.application_rate * 100).rjust(9)
+            lines.append(f"| {strategy_name} | {co2_reduction} | {rev_retained} | {efficiency} | {app_rate} |")
     
     return "\n".join(lines)
 
@@ -357,21 +413,28 @@ def export_results_to_dict(
         results: Dictionary of results from optimizer.run_all_optimizations().
     
     Returns:
-        Dictionary with baseline metrics and strategy results, all values
-        converted to simple Python types (no pandas objects).
-    
-    Example:
-        >>> export_data = export_results_to_dict(optimizer, results)
-        >>> import json
-        >>> json.dumps(export_data)  # Safe for JSON serialization
+        Dictionary with baseline metrics, strategy results, rankings,
+        and optimal combination, all values converted to simple Python types.
     """
+    # Get rankings and optimal combination
+    rankings = optimizer.rank_strategies(results)
+    optimal_combo = optimizer.find_optimal_combination(results)
+    
     export_dict = {
         "baseline": {
             "total_co2_kg": optimizer.baseline_total_co2,
-            "total_cost_usd": optimizer.baseline_total_cost,
+            "total_revenue_usd": optimizer.baseline_total_revenue,
             "total_trips": len(optimizer.travel_dataframe),
         },
-        "strategies": {}
+        "strategies": {},
+        "rankings": [],
+        "optimal_combination": {
+            "strategies_applied": optimal_combo.strategies_applied,
+            "total_co2_reduction_percentage": optimal_combo.total_co2_reduction_percentage,
+            "total_revenue_retention_percentage": optimal_combo.total_revenue_retention_percentage,
+            "final_co2_kg": optimal_combo.final_co2,
+            "final_revenue_usd": optimal_combo.final_revenue,
+        }
     }
     
     for strategy_key, result in results.items():
@@ -379,16 +442,32 @@ def export_results_to_dict(
             export_dict["strategies"][strategy_key] = {
                 "strategy_name": result.strategy_name,
                 "total_optimized_co2_kg": result.total_optimized_co2,
-                "total_optimized_cost_usd": result.total_optimized_cost,
+                "total_optimized_revenue_usd": result.total_optimized_revenue,
                 "co2_reduction_percentage": result.co2_reduction_percentage,
-                "cost_savings_percentage": result.cost_savings_percentage,
+                "revenue_retention_percentage": result.revenue_retention_percentage,
+                "application_rate": result.application_rate,
+                "efficiency_score": result.efficiency_score,
+                "affected_trips": result.affected_trips,
             }
         elif isinstance(result, BundlingResult):
             export_dict["strategies"][strategy_key] = {
                 "strategy_name": result.strategy_name,
                 "co2_savings_kg": result.co2_savings,
-                "cost_savings_usd": result.cost_savings,
+                "revenue_impact_usd": result.revenue_impact,
                 "bundleable_trip_pairs": result.bundleable_trip_pairs,
+                "application_rate": result.application_rate,
+                "efficiency_score": result.efficiency_score,
             }
+    
+    # Add rankings
+    for r in rankings:
+        export_dict["rankings"].append({
+            "rank": r.rank,
+            "strategy_name": r.strategy_name,
+            "efficiency_score": r.efficiency_score,
+            "co2_reduction_percentage": r.co2_reduction_percentage,
+            "revenue_retention_percentage": r.revenue_retention_percentage,
+            "application_rate": r.application_rate,
+        })
     
     return export_dict

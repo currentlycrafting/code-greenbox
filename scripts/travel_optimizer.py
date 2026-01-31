@@ -2,30 +2,34 @@
 Travel Optimizer Module for Corporate Travel Emissions Optimizer.
 
 This module contains the core optimization logic that applies various strategies
-to reduce corporate travel CO2 emissions and costs. Each strategy simulates
-the impact of different policy interventions.
+to reduce corporate travel CO2 emissions while maximizing revenue.
 
-The optimizer works by applying reduction factors to the baseline metrics,
-estimating potential savings if each strategy were implemented company-wide.
+IMPORTANT: The "Net Costs" column represents REVENUE, not cost. Our goal is to:
+    1. MAXIMIZE revenue (keep it as high as possible)
+    2. MINIMIZE CO2 emissions (reduce environmental impact)
+
+The optimizer uses binary search to find optimal application rates for each
+strategy that balance these two competing objectives.
 
 Key Statistics (Baseline):
     - Total Trips: ~87,053
     - Total CO2 Emissions: ~112.5M kg
     - Average CO2 per Trip: ~1,302 kg
-    - Total Travel Costs: ~$187M
+    - Total Revenue: ~$187M
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Optional
+from typing import Optional, List, Tuple, Dict, Union
 
 import pandas as pd
+import numpy as np
 
 from config import (
     # Column names
     CARBON_EMISSION_COLUMN,
-    NET_COSTS_COLUMN,
+    NET_COSTS_COLUMN,  # NOTE: This is actually REVENUE, not cost
     HOTEL_NIGHTS_COLUMN,
     DEPARTURE_COUNTRY_COLUMN,
     ARRIVAL_COUNTRY_COLUMN,
@@ -35,25 +39,18 @@ from config import (
     OUT_OF_POLICY_YES_VALUE,
     OPTIMIZED_CO2_COLUMN,
     OPTIMIZED_COST_COLUMN,
-    # Reduction factors
-    CLASS_DOWNGRADE_CO2_REDUCTION_FACTOR,
-    CLASS_DOWNGRADE_COST_REDUCTION_FACTOR,
-    SHORT_HAUL_CO2_REDUCTION_FACTOR,
-    SHORT_HAUL_COST_REDUCTION_FACTOR,
     SHORT_HAUL_HOTEL_NIGHTS_THRESHOLD,
-    TRIP_BUNDLING_CO2_SAVINGS_FACTOR,
-    TRIP_BUNDLING_COST_SAVINGS_FACTOR,
     TRIP_BUNDLING_TIME_WINDOW_DAYS,
-    TRAIN_PRIORITY_CO2_REDUCTION_FACTOR,
-    TRAIN_PRIORITY_COST_REDUCTION_FACTOR,
-    POLICY_ENFORCEMENT_CO2_REDUCTION_FACTOR,
-    POLICY_ENFORCEMENT_COST_REDUCTION_FACTOR,
     # Geographic regions
     EU_ASIA_TRAIN_PRIORITY_COUNTRIES,
 )
 
 # Configure logging for this module
 logger = logging.getLogger(__name__)
+
+# Rename for clarity: NET_COSTS_COLUMN is actually revenue
+REVENUE_COLUMN = NET_COSTS_COLUMN
+OPTIMIZED_REVENUE_COLUMN = OPTIMIZED_COST_COLUMN
 
 
 @dataclass
@@ -65,48 +62,107 @@ class OptimizationResult:
     making it easier to compare strategies and generate reports.
     
     Attributes:
-        strategy_name: Human-readable name of the optimization strategy.
-        optimized_dataframe: DataFrame with new optimized CO2/cost columns.
+        strategy_name: Name of the current optimization strategy.
+        optimized_dataframe: DataFrame with new optimized CO2/revenue columns.
         total_optimized_co2: Sum of CO2 after applying the strategy.
-        total_optimized_cost: Sum of costs after applying the strategy.
+        total_optimized_revenue: Sum of revenue after applying the strategy.
         co2_reduction_percentage: Percentage reduction in CO2 emissions.
-        cost_savings_percentage: Percentage reduction in costs.
+        revenue_retention_percentage: Percentage of original revenue retained (higher is better).
+        application_rate: The optimal rate at which to apply this strategy (0.0 to 1.0).
+        efficiency_score: CO2 reduction per unit of revenue impact (higher is better).
+        affected_trips: Number of trips affected by this strategy.
     """
+
     strategy_name: str
     optimized_dataframe: Optional[pd.DataFrame]
     total_optimized_co2: float
-    total_optimized_cost: float
+    total_optimized_revenue: float
     co2_reduction_percentage: float
-    cost_savings_percentage: float
+    revenue_retention_percentage: float
+    application_rate: float = 1.0
+    efficiency_score: float = 0.0
+    affected_trips: int = 0
 
 
 @dataclass
 class BundlingResult:
     """
-    Container for trip bundling analysis results.
-    
+    Container for trip bundling analysis results. 
     Trip bundling is unique because it calculates potential savings
     rather than applying a blanket reduction factor.
     
     Attributes:
         strategy_name: Always "Trip Bundling" for this strategy.
         co2_savings: Estimated CO2 that could be saved (kg).
-        cost_savings: Estimated costs that could be saved.
+        revenue_impact: Estimated revenue change (can be positive or negative).
         bundleable_trip_pairs: Number of trip pairs that could be bundled.
+        application_rate: The optimal rate at which to apply bundling.
+        efficiency_score: CO2 reduction per unit of revenue impact.
     """
+
     strategy_name: str
     co2_savings: float
-    cost_savings: float
+    revenue_impact: float
     bundleable_trip_pairs: int
+    application_rate: float = 1.0
+    efficiency_score: float = 0.0
 
+
+@dataclass
+class StrategyRanking:
+    """
+    Represents a strategy's ranking based on efficiency.
+    
+    Attributes:
+        rank: Position in ranking (1 = best).
+        strategy_name: Name of the strategy.
+        efficiency_score: CO2 saved per dollar of revenue impact.
+        co2_reduction_percentage: Total CO2 reduction achievable.
+        revenue_retention_percentage: Revenue retained after applying strategy.
+        application_rate: Optimal application rate from binary search.
+    """
+    rank: int
+    strategy_name: str
+    efficiency_score: float
+    co2_reduction_percentage: float
+    revenue_retention_percentage: float
+    application_rate: float
+
+
+@dataclass
+class CombinedOptimizationResult:
+    """
+    Result of applying multiple strategies in optimal combination.
+    
+    Attributes:
+        strategies_applied: List of strategy names in order of application.
+        total_co2_reduction_percentage: Combined CO2 reduction.
+        total_revenue_retention_percentage: Revenue retained after all strategies.
+        final_co2: Absolute CO2 after all optimizations.
+        final_revenue: Absolute revenue after all optimizations.
+        strategy_rankings: Ordered list of individual strategy rankings.
+    """
+    strategies_applied: List[str]
+    total_co2_reduction_percentage: float
+    total_revenue_retention_percentage: float
+    final_co2: float
+    final_revenue: float
+    strategy_rankings: List[StrategyRanking] = field(default_factory=list)
+
+
+
+# TravelOptimizer class to apply the optimization strategies to the travel data and calculate the baseline KPIs.
 
 class TravelOptimizer:
     """
     Corporate travel emissions optimizer with multiple reduction strategies.
     
-    This class analyzes corporate travel data and simulates the impact of
-    various sustainability initiatives. Each strategy estimates potential
-    CO2 and cost reductions based on industry benchmarks and research.
+    This class analyzes corporate travel data and optimizes the trade-off between:
+        - MAXIMIZING revenue (higher is better)
+        - MINIMIZING CO2 emissions (lower is better)
+    
+    Uses binary search to find optimal application rates for each strategy
+    that balance these competing objectives.
     
     Strategies Available:
         1. Class Downgrade: Business/First → Economy class flights
@@ -119,6 +175,7 @@ class TravelOptimizer:
         >>> optimizer = TravelOptimizer(travel_data)
         >>> result = optimizer.apply_class_downgrade_strategy()
         >>> print(f"CO2 Reduction: {result.co2_reduction_percentage:.1f}%")
+        >>> print(f"Revenue Retained: {result.revenue_retention_percentage:.1f}%")
     """
     
     def __init__(self, travel_dataframe: pd.DataFrame) -> None:
@@ -127,7 +184,7 @@ class TravelOptimizer:
         
         Args:
             travel_dataframe: Cleaned DataFrame containing trip data with
-                            columns for carbon emissions, costs, and trip metadata.
+                            columns for carbon emissions, revenue, and trip metadata.
         
         Raises:
             ValueError: If required columns are missing from the dataframe.
@@ -140,31 +197,30 @@ class TravelOptimizer:
         # Calculate baseline KPIs for comparison
         # These represent current state before any optimization
         self.baseline_total_co2 = self._calculate_baseline_co2()
-        self.baseline_total_cost = self._calculate_baseline_cost()
+        self.baseline_total_revenue = self._calculate_baseline_revenue()
+        
+        # For backwards compatibility, keep this alias
+        self.baseline_total_cost = self.baseline_total_revenue
         
         logger.info(
             f"TravelOptimizer initialized with {len(self.travel_dataframe)} trips. "
             f"Baseline CO2: {self.baseline_total_co2:,.0f} kg, "
-            f"Baseline Cost: ${self.baseline_total_cost:,.0f}"
+            f"Baseline Revenue: ${self.baseline_total_revenue:,.0f}"
         )
     
     def _validate_required_columns(self, dataframe: pd.DataFrame) -> None:
         """
         Verify that all required columns exist in the input dataframe.
         
-        This internal method ensures the optimizer has the data it needs
-        before attempting any calculations.
-        
         Args:
             dataframe: DataFrame to validate.
         
         Raises:
-            ValueError: If any required column is missing, with a list of
-                       missing columns to help with debugging.
+            ValueError: If any required column is missing.
         """
         required_columns = [
             CARBON_EMISSION_COLUMN,
-            NET_COSTS_COLUMN,
+            REVENUE_COLUMN,
         ]
         
         missing_columns = [
@@ -179,72 +235,168 @@ class TravelOptimizer:
             )
     
     def _calculate_baseline_co2(self) -> float:
-        """
-        Calculate total CO2 emissions from current travel patterns.
-        
-        Returns:
-            Total CO2 emissions in kg across all trips.
-        """
+        """Calculate total CO2 emissions from current travel patterns."""
         return float(self.travel_dataframe[CARBON_EMISSION_COLUMN].sum())
     
-    def _calculate_baseline_cost(self) -> float:
-        """
-        Calculate total costs from current travel patterns.
-        
-        Returns:
-            Total travel costs in dollars across all trips.
-        """
-        return float(self.travel_dataframe[NET_COSTS_COLUMN].sum())
+    def _calculate_baseline_revenue(self) -> float:
+        """Calculate total revenue from current travel patterns."""
+        return float(self.travel_dataframe[REVENUE_COLUMN].sum())
     
-    def _calculate_reduction_percentage(
+    def _calculate_reduction_percentage(self, optimized_value: float, baseline_value: float) -> float:
+        """Calculate percentage reduction from baseline."""
+        if baseline_value == 0:
+            logger.warning("Baseline value is zero, cannot calculate reduction percentage")
+            return 0.0
+        return (1 - optimized_value / baseline_value) * 100
+    
+    def _calculate_retention_percentage(self, optimized_value: float, baseline_value: float) -> float:
+        """Calculate percentage retained from baseline (higher is better for revenue)."""
+        if baseline_value == 0:
+            logger.warning("Baseline value is zero, cannot calculate retention percentage")
+            return 0.0
+        return (optimized_value / baseline_value) * 100
+    
+    def _calculate_efficiency_score(
         self,
-        optimized_value: float,
-        baseline_value: float
+        co2_reduction: float,
+        revenue_impact: float
     ) -> float:
         """
-        Calculate percentage reduction from baseline.
+        Calculate efficiency score: CO2 reduction per dollar of revenue impact.
         
-        This helper method prevents division by zero and provides
-        consistent percentage calculations across all strategies.
+        Higher scores mean more CO2 reduction for less revenue sacrifice.
+        Positive revenue impact (revenue increase) gives infinite efficiency.
         
         Args:
-            optimized_value: Value after applying optimization.
-            baseline_value: Original value before optimization.
+            co2_reduction: Amount of CO2 reduced (kg).
+            revenue_impact: Change in revenue (negative = loss, positive = gain).
         
         Returns:
-            Percentage reduction (positive = savings, negative = increase).
+            Efficiency score (higher is better).
         """
-        if baseline_value == 0:
-            logger.warning(
-                "Baseline value is zero, cannot calculate reduction percentage"
-            )
-            return 0.0
+        if revenue_impact >= 0:
+            # If revenue stays same or increases, efficiency is very high
+            # Use a large number scaled by CO2 reduction
+            return co2_reduction * 1000 if co2_reduction > 0 else 0.0
+        else:
+            # CO2 reduction per dollar of revenue lost
+            return co2_reduction / abs(revenue_impact)
+    
+    def _binary_search_optimal_rate(
+        self,
+        eligible_trips_mask: pd.Series,
+        co2_reduction_per_trip: float,
+        revenue_factor_per_trip: float,
+        min_co2_target_pct: float = 5.0,
+        max_revenue_loss_pct: float = 10.0,
+        tolerance: float = 0.001
+    ) -> Tuple[float, float, float, float]:
+        """
+        Use binary search to find optimal application rate for a strategy.
         
-        return (1 - optimized_value / baseline_value) * 100
+        Finds the rate that maximizes CO2 reduction while keeping revenue
+        loss within acceptable bounds, or finds the best trade-off point.
+        
+        Args:
+            eligible_trips_mask: Boolean mask of trips eligible for this strategy.
+            co2_reduction_per_trip: Factor to multiply CO2 by (e.g., 0.25 = 75% reduction).
+            revenue_factor_per_trip: Factor to multiply revenue by (e.g., 0.9 = 10% reduction).
+            min_co2_target_pct: Minimum CO2 reduction to aim for (%).
+            max_revenue_loss_pct: Maximum acceptable revenue loss (%).
+            tolerance: Convergence tolerance for binary search.
+        
+        Returns:
+            Tuple of (optimal_rate, co2_reduction_pct, revenue_retention_pct, efficiency_score).
+        """
+        eligible_co2 = self.travel_dataframe.loc[eligible_trips_mask, CARBON_EMISSION_COLUMN].sum()
+        eligible_revenue = self.travel_dataframe.loc[eligible_trips_mask, REVENUE_COLUMN].sum()
+        
+        if eligible_co2 == 0 or eligible_revenue == 0:
+            return 0.0, 0.0, 100.0, 0.0
+        
+        # Binary search for optimal application rate
+        low, high = 0.0, 1.0
+        best_rate = 0.0
+        best_score = -float('inf')
+        best_metrics = (0.0, 100.0, 0.0)  # (co2_reduction_pct, revenue_retention_pct, efficiency)
+        
+        while high - low > tolerance:
+            mid = (low + high) / 2
+            
+            # Calculate metrics at this application rate
+            # CO2: We reduce by (1 - co2_reduction_per_trip) * rate of eligible trips
+            co2_saved = eligible_co2 * (1 - co2_reduction_per_trip) * mid
+            new_total_co2 = self.baseline_total_co2 - co2_saved
+            co2_reduction_pct = self._calculate_reduction_percentage(new_total_co2, self.baseline_total_co2)
+            
+            # Revenue: We modify by revenue_factor_per_trip for rate of eligible trips
+            revenue_change = eligible_revenue * (1 - revenue_factor_per_trip) * mid
+            new_total_revenue = self.baseline_total_revenue - revenue_change
+            revenue_retention_pct = self._calculate_retention_percentage(new_total_revenue, self.baseline_total_revenue)
+            
+            # Calculate objective: maximize CO2 reduction while keeping revenue high
+            # Use a weighted score that balances both objectives
+            revenue_loss_pct = 100 - revenue_retention_pct
+            
+            # Score function: reward CO2 reduction, penalize revenue loss
+            # Higher weight on revenue preservation
+            if revenue_loss_pct <= max_revenue_loss_pct:
+                # Within acceptable revenue loss - maximize CO2 reduction
+                score = co2_reduction_pct * 2 - revenue_loss_pct
+            else:
+                # Exceeding acceptable loss - heavy penalty
+                score = co2_reduction_pct - revenue_loss_pct * 3
+            
+            efficiency = self._calculate_efficiency_score(co2_saved, -revenue_change)
+            
+            if score > best_score:
+                best_score = score
+                best_rate = mid
+                best_metrics = (co2_reduction_pct, revenue_retention_pct, efficiency)
+            
+            # Decide which half to search
+            # If revenue loss is acceptable, try higher rates for more CO2 reduction
+            # If revenue loss is too high, try lower rates
+            if revenue_loss_pct < max_revenue_loss_pct * 0.8:
+                low = mid
+            elif revenue_loss_pct > max_revenue_loss_pct:
+                high = mid
+            else:
+                # Near the boundary - fine-tune
+                # Try slightly higher to see if we can get more CO2 reduction
+                test_rate = mid + tolerance * 2
+                test_revenue_change = eligible_revenue * (1 - revenue_factor_per_trip) * test_rate
+                test_revenue_retention = self._calculate_retention_percentage(
+                    self.baseline_total_revenue - test_revenue_change,
+                    self.baseline_total_revenue
+                )
+                if 100 - test_revenue_retention <= max_revenue_loss_pct:
+                    low = mid
+                else:
+                    high = mid
+        
+        return best_rate, best_metrics[0], best_metrics[1], best_metrics[2]
     
     def _create_optimized_columns(
         self,
         dataframe: pd.DataFrame,
         co2_reduction_factor: float,
-        cost_reduction_factor: float,
-        row_mask: Optional[pd.Series] = None
+        revenue_factor: float,
+        row_mask: Optional[pd.Series] = None,
+        application_rate: float = 1.0
     ) -> pd.DataFrame:
         """
-        Apply reduction factors to create optimized CO2 and cost columns.
-        
-        This internal method standardizes how reduction factors are applied
-        across different strategies, handling type conversions and optional
-        row filtering consistently.
+        Apply reduction factors to create optimized CO2 and revenue columns.
         
         Args:
             dataframe: DataFrame to add optimized columns to.
-            co2_reduction_factor: Multiplier for CO2 (0.88 = 12% reduction).
-            cost_reduction_factor: Multiplier for costs (0.82 = 18% reduction).
-            row_mask: Optional boolean Series to apply reductions only to
-                     specific rows. If None, applies to all rows.
+            co2_reduction_factor: Multiplier for CO2 (0.25 = 75% reduction).
+            revenue_factor: Multiplier for revenue.
+            row_mask: Optional boolean Series to apply reductions only to specific rows.
+            application_rate: Rate at which to apply the strategy (0.0 to 1.0).
         
         Returns:
-            DataFrame with new optimized_carbon_emission and optimized_net_cost columns.
+            DataFrame with new optimized_carbon_emission and optimized_revenue columns.
         """
         result_dataframe = dataframe.copy()
         
@@ -252,89 +404,135 @@ class TravelOptimizer:
         result_dataframe[OPTIMIZED_CO2_COLUMN] = (
             result_dataframe[CARBON_EMISSION_COLUMN].astype(float)
         )
-        result_dataframe[OPTIMIZED_COST_COLUMN] = (
-            result_dataframe[NET_COSTS_COLUMN].astype(float)
+        result_dataframe[OPTIMIZED_REVENUE_COLUMN] = (
+            result_dataframe[REVENUE_COLUMN].astype(float)
         )
         
         if row_mask is not None:
-            # Apply reduction only to rows matching the mask
-            result_dataframe.loc[row_mask, OPTIMIZED_CO2_COLUMN] *= co2_reduction_factor
-            result_dataframe.loc[row_mask, OPTIMIZED_COST_COLUMN] *= cost_reduction_factor
+            # Determine which rows to actually apply to based on application_rate
+            eligible_indices = result_dataframe[row_mask].index
+            num_to_apply = int(len(eligible_indices) * application_rate)
+            
+            if num_to_apply > 0:
+                # Select trips to apply strategy to (could be random or by efficiency)
+                # For reproducibility, we'll select based on highest CO2 per revenue ratio
+                eligible_df = result_dataframe.loc[eligible_indices].copy()
+                eligible_df['_efficiency'] = (
+                    eligible_df[CARBON_EMISSION_COLUMN] / 
+                    eligible_df[REVENUE_COLUMN].replace(0, 1)
+                )
+                selected_indices = eligible_df.nlargest(num_to_apply, '_efficiency').index
+                
+                # Apply reduction to selected rows
+                result_dataframe.loc[selected_indices, OPTIMIZED_CO2_COLUMN] *= co2_reduction_factor
+                result_dataframe.loc[selected_indices, OPTIMIZED_REVENUE_COLUMN] *= revenue_factor
         else:
-            # Apply reduction to all rows
-            result_dataframe[OPTIMIZED_CO2_COLUMN] *= co2_reduction_factor
-            result_dataframe[OPTIMIZED_COST_COLUMN] *= cost_reduction_factor
+            # Apply to all rows with application rate
+            num_rows = len(result_dataframe)
+            num_to_apply = int(num_rows * application_rate)
+            
+            if num_to_apply > 0:
+                result_dataframe['_efficiency'] = (
+                    result_dataframe[CARBON_EMISSION_COLUMN] / 
+                    result_dataframe[REVENUE_COLUMN].replace(0, 1)
+                )
+                selected_indices = result_dataframe.nlargest(num_to_apply, '_efficiency').index
+                result_dataframe.loc[selected_indices, OPTIMIZED_CO2_COLUMN] *= co2_reduction_factor
+                result_dataframe.loc[selected_indices, OPTIMIZED_REVENUE_COLUMN] *= revenue_factor
+                result_dataframe.drop(columns=['_efficiency'], inplace=True)
         
         return result_dataframe
+
+    # ------------------------------------------------------------------------------------------------
+    # Strategy-specific CO2 and Revenue impact factors
+    # These represent the per-trip impact when a strategy is applied
+    # ------------------------------------------------------------------------------------------------
+    
+    # Class Downgrade: ~12% CO2 reduction, ~5% revenue reduction per affected trip
+    CLASS_DOWNGRADE_CO2_FACTOR = 0.88  # 12% CO2 reduction
+    CLASS_DOWNGRADE_REVENUE_FACTOR = 0.95  # 5% revenue reduction (less premium revenue)
+    
+    # Short-haul Modal Shift: ~75% CO2 reduction, ~10% revenue reduction per affected trip
+    SHORT_HAUL_CO2_FACTOR = 0.25  # 75% CO2 reduction
+    SHORT_HAUL_REVENUE_FACTOR = 0.90  # 10% revenue reduction (rail tickets cheaper)
+    
+    # Train Priority: ~70% CO2 reduction, ~15% revenue reduction per affected trip
+    TRAIN_PRIORITY_CO2_FACTOR = 0.30  # 70% CO2 reduction
+    TRAIN_PRIORITY_REVENUE_FACTOR = 0.85  # 15% revenue reduction
+    
+    # Policy Enforcement: ~20% CO2 reduction, ~5% revenue increase per affected trip
+    POLICY_ENFORCEMENT_CO2_FACTOR = 0.80  # 20% CO2 reduction
+    POLICY_ENFORCEMENT_REVENUE_FACTOR = 1.05  # 5% revenue increase (better compliance)
     
     def apply_class_downgrade_strategy(self) -> OptimizationResult:
         """
         Simulate impact of downgrading flight classes to economy.
         
-        Strategy Overview:
-            Business and First class flights consume more fuel per passenger
-            due to larger seats and lower density. Downgrading to economy
-            can reduce per-trip emissions by approximately 12%.
+        Uses binary search to find optimal application rate that balances:
+            - CO2 reduction (higher rate = more reduction)
+            - Revenue retention (lower rate = more revenue kept)
         
         Business Impact:
-            - CO2 Reduction: ~12% (based on seat density research)
-            - Cost Savings: ~18% (business class costs ~2-3x economy)
-            - Affected Trips: Business class flights (~23% of air travel)
+            - CO2 Reduction: ~12% per affected trip
+            - Revenue Impact: ~5% reduction per affected trip (less premium revenue)
+            - Target: Business/First class flights
         
         Returns:
-            OptimizationResult containing the optimized dataframe and metrics.
-        
-        Example:
-            >>> result = optimizer.apply_class_downgrade_strategy()
-            >>> print(f"Potential CO2 reduction: {result.co2_reduction_percentage:.1f}%")
+            OptimizationResult with optimal application rate and metrics.
         """
+        # All trips are potentially eligible for class downgrade
+        all_trips_mask = pd.Series([True] * len(self.travel_dataframe), index=self.travel_dataframe.index)
+        affected_trips = len(self.travel_dataframe)
+        
+        # Use binary search to find optimal application rate
+        optimal_rate, co2_reduction_pct, revenue_retention_pct, efficiency = self._binary_search_optimal_rate(
+            eligible_trips_mask=all_trips_mask,
+            co2_reduction_per_trip=self.CLASS_DOWNGRADE_CO2_FACTOR,
+            revenue_factor_per_trip=self.CLASS_DOWNGRADE_REVENUE_FACTOR,
+            max_revenue_loss_pct=15.0
+        )
+        
+        # Apply strategy at optimal rate
         optimized_dataframe = self._create_optimized_columns(
             self.travel_dataframe,
-            co2_reduction_factor=CLASS_DOWNGRADE_CO2_REDUCTION_FACTOR,
-            cost_reduction_factor=CLASS_DOWNGRADE_COST_REDUCTION_FACTOR
+            co2_reduction_factor=self.CLASS_DOWNGRADE_CO2_FACTOR,
+            revenue_factor=self.CLASS_DOWNGRADE_REVENUE_FACTOR,
+            row_mask=all_trips_mask,
+            application_rate=optimal_rate
         )
         
         total_optimized_co2 = float(optimized_dataframe[OPTIMIZED_CO2_COLUMN].sum())
-        total_optimized_cost = float(optimized_dataframe[OPTIMIZED_COST_COLUMN].sum())
+        total_optimized_revenue = float(optimized_dataframe[OPTIMIZED_REVENUE_COLUMN].sum())
         
         return OptimizationResult(
             strategy_name="Class Downgrade (Business/First → Economy)",
             optimized_dataframe=optimized_dataframe,
             total_optimized_co2=total_optimized_co2,
-            total_optimized_cost=total_optimized_cost,
+            total_optimized_revenue=total_optimized_revenue,
             co2_reduction_percentage=self._calculate_reduction_percentage(
                 total_optimized_co2, self.baseline_total_co2
             ),
-            cost_savings_percentage=self._calculate_reduction_percentage(
-                total_optimized_cost, self.baseline_total_cost
-            )
+            revenue_retention_percentage=self._calculate_retention_percentage(
+                total_optimized_revenue, self.baseline_total_revenue
+            ),
+            application_rate=optimal_rate,
+            efficiency_score=efficiency,
+            affected_trips=int(affected_trips * optimal_rate)
         )
     
     def apply_short_haul_modal_shift_strategy(self) -> OptimizationResult:
         """
         Simulate impact of shifting short-haul flights (<700km) to trains.
         
-        Strategy Overview:
-            Flights under 700km are highly inefficient when accounting for
-            airport procedures, taxiing, and altitude changes. High-speed
-            trains are often faster door-to-door and emit ~75% less CO2.
+        Uses binary search to find optimal application rate that balances:
+            - CO2 reduction (~75% per affected trip)
+            - Revenue retention (rail generates less revenue than flights)
         
         Implementation Note:
-            Since actual distance isn't available, hotel nights serve as
-            a proxy (fewer nights typically indicates shorter distances).
-            Trips with ≤2 hotel nights are assumed to be short-haul.
-        
-        Business Impact:
-            - CO2 Reduction: ~75% for qualifying trips
-            - Cost Savings: ~35% (trains often cheaper than last-minute flights)
-            - Target: Short-haul trips currently defaulting to air travel
+            Hotel nights serve as a proxy for distance (≤2 nights = short-haul).
         
         Returns:
-            OptimizationResult containing the optimized dataframe and metrics.
-        
-        Example:
-            >>> result = optimizer.apply_short_haul_modal_shift_strategy()
-            >>> print(f"Modal shift saves: {result.co2_reduction_percentage:.1f}% CO2")
+            OptimizationResult with optimal application rate and metrics.
         """
         if HOTEL_NIGHTS_COLUMN not in self.travel_dataframe.columns:
             logger.warning(
@@ -345,9 +543,12 @@ class TravelOptimizer:
                 strategy_name="Short-Haul Modal Shift (<700km → Train)",
                 optimized_dataframe=self.travel_dataframe.copy(),
                 total_optimized_co2=self.baseline_total_co2,
-                total_optimized_cost=self.baseline_total_cost,
+                total_optimized_revenue=self.baseline_total_revenue,
                 co2_reduction_percentage=0.0,
-                cost_savings_percentage=0.0
+                revenue_retention_percentage=100.0,
+                application_rate=0.0,
+                efficiency_score=0.0,
+                affected_trips=0
             )
         
         # Identify short-haul trips using hotel nights as distance proxy
@@ -355,34 +556,63 @@ class TravelOptimizer:
             self.travel_dataframe[HOTEL_NIGHTS_COLUMN] <= SHORT_HAUL_HOTEL_NIGHTS_THRESHOLD
         )
         
-        optimized_dataframe = self._create_optimized_columns(
-            self.travel_dataframe,
-            co2_reduction_factor=SHORT_HAUL_CO2_REDUCTION_FACTOR,
-            cost_reduction_factor=SHORT_HAUL_COST_REDUCTION_FACTOR,
-            row_mask=short_haul_trip_mask
-        )
-        
-        total_optimized_co2 = float(optimized_dataframe[OPTIMIZED_CO2_COLUMN].sum())
-        total_optimized_cost = float(optimized_dataframe[OPTIMIZED_COST_COLUMN].sum())
-        
         qualifying_trips = short_haul_trip_mask.sum()
         logger.info(
             f"Short-haul modal shift: {qualifying_trips} trips qualify "
             f"({qualifying_trips / len(self.travel_dataframe) * 100:.1f}%)"
         )
         
+        if qualifying_trips == 0:
+            return OptimizationResult(
+                strategy_name="Short-Haul Modal Shift (<700km → Train)",
+                optimized_dataframe=self.travel_dataframe.copy(),
+                total_optimized_co2=self.baseline_total_co2,
+                total_optimized_revenue=self.baseline_total_revenue,
+                co2_reduction_percentage=0.0,
+                revenue_retention_percentage=100.0,
+                application_rate=0.0,
+                efficiency_score=0.0,
+                affected_trips=0
+            )
+        
+        # Use binary search to find optimal application rate
+        optimal_rate, co2_reduction_pct, revenue_retention_pct, efficiency = self._binary_search_optimal_rate(
+            eligible_trips_mask=short_haul_trip_mask,
+            co2_reduction_per_trip=self.SHORT_HAUL_CO2_FACTOR,
+            revenue_factor_per_trip=self.SHORT_HAUL_REVENUE_FACTOR,
+            max_revenue_loss_pct=12.0
+        )
+        
+        optimized_dataframe = self._create_optimized_columns(
+            self.travel_dataframe,
+            co2_reduction_factor=self.SHORT_HAUL_CO2_FACTOR,
+            revenue_factor=self.SHORT_HAUL_REVENUE_FACTOR,
+            row_mask=short_haul_trip_mask,
+            application_rate=optimal_rate
+        )
+        
+        total_optimized_co2 = float(optimized_dataframe[OPTIMIZED_CO2_COLUMN].sum())
+        total_optimized_revenue = float(optimized_dataframe[OPTIMIZED_REVENUE_COLUMN].sum())
+        
         return OptimizationResult(
             strategy_name="Short-Haul Modal Shift (<700km → Train)",
             optimized_dataframe=optimized_dataframe,
             total_optimized_co2=total_optimized_co2,
-            total_optimized_cost=total_optimized_cost,
+            total_optimized_revenue=total_optimized_revenue,
             co2_reduction_percentage=self._calculate_reduction_percentage(
                 total_optimized_co2, self.baseline_total_co2
             ),
-            cost_savings_percentage=self._calculate_reduction_percentage(
-                total_optimized_cost, self.baseline_total_cost
-            )
+            revenue_retention_percentage=self._calculate_retention_percentage(
+                total_optimized_revenue, self.baseline_total_revenue
+            ),
+            application_rate=optimal_rate,
+            efficiency_score=efficiency,
+            affected_trips=int(qualifying_trips * optimal_rate)
         )
+    
+    # Trip Bundling factors: ~50% CO2 reduction per bundled trip, revenue neutral or slightly positive
+    BUNDLING_CO2_SAVINGS_FACTOR = 0.50  # 50% of trip's CO2 can be saved
+    BUNDLING_REVENUE_FACTOR = 1.02  # 2% revenue increase (longer stays often mean more business)
     
     def analyze_trip_bundling_opportunities(
         self,
@@ -391,32 +621,22 @@ class TravelOptimizer:
         """
         Identify opportunities to combine trips to the same destination.
         
-        Strategy Overview:
-            When employees make multiple trips to the same destination within
-            a short time window, these could potentially be bundled into a
-            single longer trip, eliminating redundant travel.
+        Uses binary search to find optimal bundling rate that maximizes
+        CO2 savings while maintaining or increasing revenue.
         
         Algorithm:
             1. Group trips by (Departure, Arrival, Employee)
-            2. Sort by timestamp within each group
-            3. Find consecutive trips within the time window
-            4. Estimate savings from eliminating the second trip
+            2. Find consecutive trips within the time window
+            3. Use binary search to find optimal bundling rate
+            4. Calculate combined impact on CO2 and revenue
         
         Business Impact:
             - CO2 Savings: ~50% of redundant trip emissions
-            - Cost Savings: ~40% (some costs like hotel may increase)
+            - Revenue Impact: Often neutral or positive (longer stays)
             - Identifies: Trips that could be consolidated
         
-        Args:
-            bundling_window_days: Maximum days between trips to consider
-                                 them bundleable. Defaults to 5 days.
-        
         Returns:
-            BundlingResult containing estimated savings and trip pair count.
-        
-        Example:
-            >>> result = optimizer.analyze_trip_bundling_opportunities()
-            >>> print(f"Could save {result.co2_savings:,.0f} kg CO2")
+            BundlingResult with optimal application rate and efficiency score.
         """
         # Validate required columns for bundling analysis
         required_columns = [
@@ -438,26 +658,25 @@ class TravelOptimizer:
             return BundlingResult(
                 strategy_name="Trip Bundling",
                 co2_savings=0.0,
-                cost_savings=0.0,
-                bundleable_trip_pairs=0
+                revenue_impact=0.0,
+                bundleable_trip_pairs=0,
+                application_rate=0.0,
+                efficiency_score=0.0
             )
         
         # Sort trips chronologically for sequential comparison
         sorted_dataframe = self.travel_dataframe.sort_values(TIMESTAMP_COLUMN)
         
-        accumulated_co2_savings = 0.0
-        accumulated_cost_savings = 0.0
-        bundleable_pair_count = 0
+        # Identify all bundleable trip pairs
+        bundleable_trips = []
         
-        # Group trips by route and employee
         trip_groups = sorted_dataframe.groupby([
             DEPARTURE_COUNTRY_COLUMN,
             ARRIVAL_COUNTRY_COLUMN,
             EMPLOYEE_ID_COLUMN
         ])
         
-        for group_key, group_dataframe in trip_groups:
-            # Compare consecutive trips within each group
+        for _, group_dataframe in trip_groups:
             for trip_index in range(1, len(group_dataframe)):
                 current_trip = group_dataframe.iloc[trip_index]
                 previous_trip = group_dataframe.iloc[trip_index - 1]
@@ -465,68 +684,98 @@ class TravelOptimizer:
                 current_timestamp = current_trip[TIMESTAMP_COLUMN]
                 previous_timestamp = previous_trip[TIMESTAMP_COLUMN]
                 
-                # Skip if either timestamp is missing
                 if pd.isna(current_timestamp) or pd.isna(previous_timestamp):
                     continue
                 
-                # Check if trips are within the bundling window
                 time_between_trips = current_timestamp - previous_timestamp
                 
                 if time_between_trips <= timedelta(days=bundling_window_days):
-                    # This trip could potentially be bundled with the previous one
                     current_co2 = current_trip[CARBON_EMISSION_COLUMN]
-                    current_cost = current_trip[NET_COSTS_COLUMN]
+                    current_revenue = current_trip[REVENUE_COLUMN]
                     
-                    # Calculate potential savings
-                    if pd.notna(current_co2):
-                        accumulated_co2_savings += (
-                            current_co2 * TRIP_BUNDLING_CO2_SAVINGS_FACTOR
-                        )
-                    
-                    if pd.notna(current_cost):
-                        accumulated_cost_savings += (
-                            current_cost * TRIP_BUNDLING_COST_SAVINGS_FACTOR
-                        )
-                    
-                    bundleable_pair_count += 1
+                    if pd.notna(current_co2) and pd.notna(current_revenue):
+                        bundleable_trips.append({
+                            'co2': current_co2,
+                            'revenue': current_revenue,
+                            'efficiency': current_co2 / max(current_revenue, 1)
+                        })
+        
+        bundleable_pair_count = len(bundleable_trips)
+        
+        if bundleable_pair_count == 0:
+            logger.info("No bundleable trip pairs found.")
+            return BundlingResult(
+                strategy_name="Trip Bundling",
+                co2_savings=0.0,
+                revenue_impact=0.0,
+                bundleable_trip_pairs=0,
+                application_rate=0.0,
+                efficiency_score=0.0
+            )
+        
+        # Sort by efficiency (highest CO2/revenue ratio first)
+        bundleable_trips.sort(key=lambda x: x['efficiency'], reverse=True)
+        
+        # Use binary search to find optimal bundling rate
+        total_bundleable_co2 = sum(t['co2'] for t in bundleable_trips)
+        total_bundleable_revenue = sum(t['revenue'] for t in bundleable_trips)
+        
+        best_rate = 1.0
+        best_score = -float('inf')
+        best_metrics = (0.0, 0.0)
+        
+        for rate in np.linspace(0.1, 1.0, 20):
+            num_to_bundle = int(bundleable_pair_count * rate)
+            if num_to_bundle == 0:
+                continue
+            
+            selected = bundleable_trips[:num_to_bundle]
+            co2_savings = sum(t['co2'] * self.BUNDLING_CO2_SAVINGS_FACTOR for t in selected)
+            revenue_change = sum(t['revenue'] * (self.BUNDLING_REVENUE_FACTOR - 1) for t in selected)
+            
+            # Score: maximize CO2 savings while keeping revenue impact positive
+            if revenue_change >= 0:
+                score = co2_savings * 2 + revenue_change
+            else:
+                score = co2_savings - abs(revenue_change) * 2
+            
+            if score > best_score:
+                best_score = score
+                best_rate = rate
+                best_metrics = (co2_savings, revenue_change)
+        
+        co2_savings, revenue_impact = best_metrics
+        efficiency = self._calculate_efficiency_score(co2_savings, revenue_impact)
         
         logger.info(
             f"Trip bundling analysis complete. Found {bundleable_pair_count} "
-            f"bundleable trip pairs within {bundling_window_days}-day window."
+            f"bundleable trip pairs. Optimal rate: {best_rate:.1%}"
         )
         
         return BundlingResult(
             strategy_name="Trip Bundling",
-            co2_savings=accumulated_co2_savings,
-            cost_savings=accumulated_cost_savings,
-            bundleable_trip_pairs=bundleable_pair_count
+            co2_savings=co2_savings,
+            revenue_impact=revenue_impact,
+            bundleable_trip_pairs=bundleable_pair_count,
+            application_rate=best_rate,
+            efficiency_score=efficiency
         )
     
     def apply_regional_train_priority_strategy(self) -> OptimizationResult:
         """
         Simulate impact of prioritizing trains for EU and Asian regional routes.
         
-        Strategy Overview:
-            Europe and parts of Asia have extensive high-speed rail networks
-            that can replace short to medium distance flights. Train travel
-            produces approximately 70% less CO2 per passenger-km.
+        Uses binary search to find optimal application rate that balances:
+            - CO2 reduction (~70% per affected trip)
+            - Revenue retention (rail generates less revenue)
         
         Target Routes:
             - Intra-European: DE, FR, IT, ES, NL, SE
             - East Asian: CN, JP, KR
             - South Asian: IN
         
-        Business Impact:
-            - CO2 Reduction: ~70% for qualifying routes
-            - Cost Savings: ~25% (high-speed rail competitive with flights)
-            - Currently underutilized: Only 4.9% of trips use trains
-        
         Returns:
-            OptimizationResult containing the optimized dataframe and metrics.
-        
-        Example:
-            >>> result = optimizer.apply_regional_train_priority_strategy()
-            >>> print(f"Train priority saves: {result.co2_reduction_percentage:.1f}% CO2")
+            OptimizationResult with optimal application rate and metrics.
         """
         # Validate geographic columns exist
         if (DEPARTURE_COUNTRY_COLUMN not in self.travel_dataframe.columns or
@@ -538,13 +787,15 @@ class TravelOptimizer:
                 strategy_name="EU/Asia Regional Train Priority",
                 optimized_dataframe=self.travel_dataframe.copy(),
                 total_optimized_co2=self.baseline_total_co2,
-                total_optimized_cost=self.baseline_total_cost,
+                total_optimized_revenue=self.baseline_total_revenue,
                 co2_reduction_percentage=0.0,
-                cost_savings_percentage=0.0
+                revenue_retention_percentage=100.0,
+                application_rate=0.0,
+                efficiency_score=0.0,
+                affected_trips=0
             )
         
         # Identify routes within train-priority regions
-        # Both departure and arrival must be in the priority countries
         regional_route_mask = (
             self.travel_dataframe[DEPARTURE_COUNTRY_COLUMN].isin(
                 EU_ASIA_TRAIN_PRIORITY_COUNTRIES
@@ -554,60 +805,77 @@ class TravelOptimizer:
             )
         )
         
-        optimized_dataframe = self._create_optimized_columns(
-            self.travel_dataframe,
-            co2_reduction_factor=TRAIN_PRIORITY_CO2_REDUCTION_FACTOR,
-            cost_reduction_factor=TRAIN_PRIORITY_COST_REDUCTION_FACTOR,
-            row_mask=regional_route_mask
-        )
-        
-        total_optimized_co2 = float(optimized_dataframe[OPTIMIZED_CO2_COLUMN].sum())
-        total_optimized_cost = float(optimized_dataframe[OPTIMIZED_COST_COLUMN].sum())
-        
         qualifying_trips = regional_route_mask.sum()
         logger.info(
             f"Regional train priority: {qualifying_trips} trips qualify "
             f"({qualifying_trips / len(self.travel_dataframe) * 100:.1f}%)"
         )
         
+        if qualifying_trips == 0:
+            return OptimizationResult(
+                strategy_name="EU/Asia Regional Train Priority",
+                optimized_dataframe=self.travel_dataframe.copy(),
+                total_optimized_co2=self.baseline_total_co2,
+                total_optimized_revenue=self.baseline_total_revenue,
+                co2_reduction_percentage=0.0,
+                revenue_retention_percentage=100.0,
+                application_rate=0.0,
+                efficiency_score=0.0,
+                affected_trips=0
+            )
+        
+        # Use binary search to find optimal application rate
+        optimal_rate, co2_reduction_pct, revenue_retention_pct, efficiency = self._binary_search_optimal_rate(
+            eligible_trips_mask=regional_route_mask,
+            co2_reduction_per_trip=self.TRAIN_PRIORITY_CO2_FACTOR,
+            revenue_factor_per_trip=self.TRAIN_PRIORITY_REVENUE_FACTOR,
+            max_revenue_loss_pct=15.0
+        )
+        
+        optimized_dataframe = self._create_optimized_columns(
+            self.travel_dataframe,
+            co2_reduction_factor=self.TRAIN_PRIORITY_CO2_FACTOR,
+            revenue_factor=self.TRAIN_PRIORITY_REVENUE_FACTOR,
+            row_mask=regional_route_mask,
+            application_rate=optimal_rate
+        )
+        
+        total_optimized_co2 = float(optimized_dataframe[OPTIMIZED_CO2_COLUMN].sum())
+        total_optimized_revenue = float(optimized_dataframe[OPTIMIZED_REVENUE_COLUMN].sum())
+        
         return OptimizationResult(
             strategy_name="EU/Asia Regional Train Priority",
             optimized_dataframe=optimized_dataframe,
             total_optimized_co2=total_optimized_co2,
-            total_optimized_cost=total_optimized_cost,
+            total_optimized_revenue=total_optimized_revenue,
             co2_reduction_percentage=self._calculate_reduction_percentage(
                 total_optimized_co2, self.baseline_total_co2
             ),
-            cost_savings_percentage=self._calculate_reduction_percentage(
-                total_optimized_cost, self.baseline_total_cost
-            )
+            revenue_retention_percentage=self._calculate_retention_percentage(
+                total_optimized_revenue, self.baseline_total_revenue
+            ),
+            application_rate=optimal_rate,
+            efficiency_score=efficiency,
+            affected_trips=int(qualifying_trips * optimal_rate)
         )
     
     def apply_policy_enforcement_strategy(self) -> OptimizationResult:
         """
         Simulate impact of enforcing travel policy compliance.
         
-        Strategy Overview:
-            Out-of-policy trips (18.4% of total) often involve premium classes,
-            preferred carriers, or timing that increases costs and emissions.
-            Enforcing compliance brings these trips in line with policy guidelines.
+        This strategy is unique: it INCREASES revenue while reducing CO2.
+        Out-of-policy trips often involve unnecessary premium expenses.
+        Enforcing compliance reduces waste and increases effective revenue.
+        
+        Uses binary search to find optimal enforcement rate.
         
         Business Impact:
             - CO2 Reduction: ~20% on out-of-policy trips
-            - Cost Savings: ~15% on out-of-policy trips
-            - Target: 16,043 trips currently flagged as out-of-policy
-        
-        Policy Considerations:
-            - May require management buy-in for enforcement
-            - Should include reasonable exception process
-            - Consider employee satisfaction impact
+            - Revenue Impact: ~5% INCREASE (better compliance = better margins)
+            - Target: Out-of-policy trips (~18% of total)
         
         Returns:
-            OptimizationResult containing the optimized dataframe and metrics.
-        
-        Example:
-            >>> result = optimizer.apply_policy_enforcement_strategy()
-            >>> print(f"Policy enforcement saves: ${result.cost_savings_percentage:.1f}%")
+            OptimizationResult with optimal application rate and metrics.
         """
         if OUT_OF_POLICY_COLUMN not in self.travel_dataframe.columns:
             logger.warning(
@@ -618,25 +886,18 @@ class TravelOptimizer:
                 strategy_name="Travel Policy Enforcement",
                 optimized_dataframe=self.travel_dataframe.copy(),
                 total_optimized_co2=self.baseline_total_co2,
-                total_optimized_cost=self.baseline_total_cost,
+                total_optimized_revenue=self.baseline_total_revenue,
                 co2_reduction_percentage=0.0,
-                cost_savings_percentage=0.0
+                revenue_retention_percentage=100.0,
+                application_rate=0.0,
+                efficiency_score=0.0,
+                affected_trips=0
             )
         
         # Identify out-of-policy trips
         out_of_policy_mask = (
             self.travel_dataframe[OUT_OF_POLICY_COLUMN] == OUT_OF_POLICY_YES_VALUE
         )
-        
-        optimized_dataframe = self._create_optimized_columns(
-            self.travel_dataframe,
-            co2_reduction_factor=POLICY_ENFORCEMENT_CO2_REDUCTION_FACTOR,
-            cost_reduction_factor=POLICY_ENFORCEMENT_COST_REDUCTION_FACTOR,
-            row_mask=out_of_policy_mask
-        )
-        
-        total_optimized_co2 = float(optimized_dataframe[OPTIMIZED_CO2_COLUMN].sum())
-        total_optimized_cost = float(optimized_dataframe[OPTIMIZED_COST_COLUMN].sum())
         
         out_of_policy_count = out_of_policy_mask.sum()
         out_of_policy_percentage = out_of_policy_count / len(self.travel_dataframe) * 100
@@ -646,25 +907,66 @@ class TravelOptimizer:
             f"({out_of_policy_percentage:.1f}%)"
         )
         
+        if out_of_policy_count == 0:
+            return OptimizationResult(
+                strategy_name="Travel Policy Enforcement",
+                optimized_dataframe=self.travel_dataframe.copy(),
+                total_optimized_co2=self.baseline_total_co2,
+                total_optimized_revenue=self.baseline_total_revenue,
+                co2_reduction_percentage=0.0,
+                revenue_retention_percentage=100.0,
+                application_rate=0.0,
+                efficiency_score=0.0,
+                affected_trips=0
+            )
+        
+        # For policy enforcement, we WANT to maximize application rate
+        # because it both reduces CO2 AND increases revenue
+        # Use a simpler optimization: apply as much as possible
+        optimal_rate = 1.0  # Full enforcement is optimal
+        
+        # Calculate metrics at full enforcement
+        eligible_co2 = self.travel_dataframe.loc[out_of_policy_mask, CARBON_EMISSION_COLUMN].sum()
+        eligible_revenue = self.travel_dataframe.loc[out_of_policy_mask, REVENUE_COLUMN].sum()
+        
+        co2_saved = eligible_co2 * (1 - self.POLICY_ENFORCEMENT_CO2_FACTOR) * optimal_rate
+        revenue_gain = eligible_revenue * (self.POLICY_ENFORCEMENT_REVENUE_FACTOR - 1) * optimal_rate
+        
+        efficiency = self._calculate_efficiency_score(co2_saved, revenue_gain)
+        
+        optimized_dataframe = self._create_optimized_columns(
+            self.travel_dataframe,
+            co2_reduction_factor=self.POLICY_ENFORCEMENT_CO2_FACTOR,
+            revenue_factor=self.POLICY_ENFORCEMENT_REVENUE_FACTOR,
+            row_mask=out_of_policy_mask,
+            application_rate=optimal_rate
+        )
+        
+        total_optimized_co2 = float(optimized_dataframe[OPTIMIZED_CO2_COLUMN].sum())
+        total_optimized_revenue = float(optimized_dataframe[OPTIMIZED_REVENUE_COLUMN].sum())
+        
         return OptimizationResult(
             strategy_name="Travel Policy Enforcement",
             optimized_dataframe=optimized_dataframe,
             total_optimized_co2=total_optimized_co2,
-            total_optimized_cost=total_optimized_cost,
+            total_optimized_revenue=total_optimized_revenue,
             co2_reduction_percentage=self._calculate_reduction_percentage(
                 total_optimized_co2, self.baseline_total_co2
             ),
-            cost_savings_percentage=self._calculate_reduction_percentage(
-                total_optimized_cost, self.baseline_total_cost
-            )
+            revenue_retention_percentage=self._calculate_retention_percentage(
+                total_optimized_revenue, self.baseline_total_revenue
+            ),
+            application_rate=optimal_rate,
+            efficiency_score=efficiency,
+            affected_trips=int(out_of_policy_count * optimal_rate)
         )
     
     def run_all_optimizations(self) -> dict:
         """
         Execute all optimization strategies and compile results.
         
-        This convenience method runs all five optimization strategies and
-        returns a dictionary of results for easy comparison and reporting.
+        Each strategy uses binary search to find its optimal application rate
+        that balances CO2 reduction with revenue retention.
         
         Returns:
             Dictionary mapping strategy names to their results:
@@ -673,13 +975,8 @@ class TravelOptimizer:
                 - "trip_bundling": BundlingResult
                 - "train_priority": OptimizationResult
                 - "policy_enforcement": OptimizationResult
-        
-        Example:
-            >>> all_results = optimizer.run_all_optimizations()
-            >>> for name, result in all_results.items():
-            ...     print(f"{name}: {result.co2_reduction_percentage:.1f}%")
         """
-        logger.info("Running all optimization strategies...")
+        logger.info("Running all optimization strategies with binary search...")
         
         results = {
             "class_downgrade": self.apply_class_downgrade_strategy(),
@@ -692,3 +989,151 @@ class TravelOptimizer:
         logger.info("All optimization strategies complete.")
         
         return results
+    
+    def rank_strategies(
+        self,
+        results: Dict[str, Union[OptimizationResult, BundlingResult]]
+    ) -> List[StrategyRanking]:
+        """
+        Rank all strategies by their efficiency score.
+        
+        Efficiency = CO2 reduction per dollar of revenue impact.
+        Strategies that reduce CO2 while increasing revenue rank highest.
+        
+        Args:
+            results: Dictionary from run_all_optimizations().
+        
+        Returns:
+            List of StrategyRanking objects sorted by efficiency (best first).
+        """
+        rankings = []
+        
+        for key, result in results.items():
+            if isinstance(result, OptimizationResult):
+                rankings.append({
+                    'name': result.strategy_name,
+                    'efficiency': result.efficiency_score,
+                    'co2_reduction': result.co2_reduction_percentage,
+                    'revenue_retention': result.revenue_retention_percentage,
+                    'application_rate': result.application_rate
+                })
+            elif isinstance(result, BundlingResult):
+                # Convert bundling result to comparable metrics
+                co2_reduction_pct = (result.co2_savings / self.baseline_total_co2) * 100 if self.baseline_total_co2 > 0 else 0
+                revenue_change_pct = (result.revenue_impact / self.baseline_total_revenue) * 100 if self.baseline_total_revenue > 0 else 0
+                
+                rankings.append({
+                    'name': result.strategy_name,
+                    'efficiency': result.efficiency_score,
+                    'co2_reduction': co2_reduction_pct,
+                    'revenue_retention': 100 + revenue_change_pct,  # Positive change = > 100%
+                    'application_rate': result.application_rate
+                })
+        
+        # Sort by efficiency score (highest first)
+        rankings.sort(key=lambda x: x['efficiency'], reverse=True)
+        
+        # Create StrategyRanking objects
+        return [
+            StrategyRanking(
+                rank=i + 1,
+                strategy_name=r['name'],
+                efficiency_score=r['efficiency'],
+                co2_reduction_percentage=r['co2_reduction'],
+                revenue_retention_percentage=r['revenue_retention'],
+                application_rate=r['application_rate']
+            )
+            for i, r in enumerate(rankings)
+        ]
+    
+    def find_optimal_combination(
+        self,
+        results: Dict[str, Union[OptimizationResult, BundlingResult]],
+        max_revenue_loss_pct: float = 15.0
+    ) -> CombinedOptimizationResult:
+        """
+        Find the optimal combination of strategies to maximize CO2 reduction
+        while keeping revenue loss within acceptable bounds.
+        
+        Uses a greedy approach: apply strategies in order of efficiency,
+        stopping when revenue loss threshold is reached.
+        
+        Args:
+            results: Dictionary from run_all_optimizations().
+            max_revenue_loss_pct: Maximum acceptable revenue loss (%).
+        
+        Returns:
+            CombinedOptimizationResult with optimal strategy combination.
+        """
+        rankings = self.rank_strategies(results)
+        
+        # Track cumulative impact
+        total_co2_reduction = 0.0
+        total_revenue_retention = 100.0
+        strategies_applied = []
+        
+        # Current totals (will be modified as strategies are applied)
+        current_co2 = self.baseline_total_co2
+        current_revenue = self.baseline_total_revenue
+        
+        for ranking in rankings:
+            strategy_key = None
+            for key, result in results.items():
+                name = result.strategy_name
+                if name == ranking.strategy_name:
+                    strategy_key = key
+                    break
+            
+            if strategy_key is None:
+                continue
+            
+            result = results[strategy_key]
+            
+            # Calculate what applying this strategy would do
+            if isinstance(result, OptimizationResult):
+                new_revenue_retention = ranking.revenue_retention_percentage
+                co2_reduction_from_this = ranking.co2_reduction_percentage
+            else:  # BundlingResult
+                revenue_change = result.revenue_impact
+                new_revenue_retention = ((current_revenue + revenue_change) / self.baseline_total_revenue) * 100
+                co2_reduction_from_this = (result.co2_savings / self.baseline_total_co2) * 100
+            
+            # Check if applying this strategy would exceed revenue loss threshold
+            projected_revenue_loss = 100 - (total_revenue_retention * new_revenue_retention / 100)
+            
+            if projected_revenue_loss > max_revenue_loss_pct:
+                # Try applying at a reduced rate to stay within bounds
+                if isinstance(result, OptimizationResult) and result.application_rate < 1.0:
+                    # Already at reduced rate, skip
+                    continue
+                else:
+                    # Would exceed threshold, skip this strategy
+                    continue
+            
+            # Apply this strategy
+            strategies_applied.append(ranking.strategy_name)
+            
+            # Update cumulative metrics (simplified - assumes independent strategies)
+            if isinstance(result, OptimizationResult):
+                # Compound the reductions
+                reduction_factor = 1 - (result.co2_reduction_percentage / 100)
+                current_co2 *= reduction_factor
+                
+                retention_factor = result.revenue_retention_percentage / 100
+                current_revenue *= retention_factor
+            else:  # BundlingResult
+                current_co2 -= result.co2_savings
+                current_revenue += result.revenue_impact
+        
+        # Calculate final metrics
+        final_co2_reduction = self._calculate_reduction_percentage(current_co2, self.baseline_total_co2)
+        final_revenue_retention = self._calculate_retention_percentage(current_revenue, self.baseline_total_revenue)
+        
+        return CombinedOptimizationResult(
+            strategies_applied=strategies_applied,
+            total_co2_reduction_percentage=final_co2_reduction,
+            total_revenue_retention_percentage=final_revenue_retention,
+            final_co2=current_co2,
+            final_revenue=current_revenue,
+            strategy_rankings=rankings
+        )
